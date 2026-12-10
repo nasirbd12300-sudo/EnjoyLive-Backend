@@ -278,6 +278,36 @@ const messagingReady = pool.query(`
   "CREATE INDEX IF NOT EXISTS direct_messages_pair_idx ON direct_messages (sender_id, receiver_id, id)"
 ));
 
+app.get("/api/messages/inbox", auth, wrap(async (q, s) => {
+  await messagingReady;
+  const me = Number(q.user.sub);
+  const r = await pool.query(
+    `WITH ranked AS (
+       SELECT
+         CASE WHEN sender_id=$1 THEN receiver_id ELSE sender_id END AS other_id,
+         sender_id, receiver_id, body, created_at,
+         ROW_NUMBER() OVER (
+           PARTITION BY LEAST(sender_id,receiver_id), GREATEST(sender_id,receiver_id)
+           ORDER BY id DESC
+         ) AS rn
+       FROM direct_messages
+       WHERE sender_id=$1 OR receiver_id=$1
+     )
+     SELECT ranked.other_id AS user_id, users.username, ranked.body,
+            ranked.created_at, ranked.sender_id,
+            (SELECT COUNT(*)::int FROM direct_messages unread
+             WHERE unread.sender_id=ranked.other_id
+               AND unread.receiver_id=$1 AND unread.read_at IS NULL) AS unread_count
+     FROM ranked
+     JOIN users ON users.id=ranked.other_id
+     WHERE ranked.rn=1
+     ORDER BY ranked.created_at DESC
+     LIMIT 100`,
+    [me]
+  );
+  s.json({ conversations: r.rows });
+}));
+
 app.get("/api/messages/:userId", auth, wrap(async (q, s) => {
   await messagingReady;
   const other = Number(q.params.userId);
