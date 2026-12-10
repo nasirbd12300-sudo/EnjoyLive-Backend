@@ -230,6 +230,40 @@ app.get("/api/me", auth, wrap(async (q, s) => {
   s.json({ user: r.rows[0] });
 }));
 
+// Search users by numeric ID or username (authenticated; public profile fields only)
+app.get("/api/users/search", auth, wrap(async (q, s) => {
+  const term = String(q.query.q || "").trim();
+
+  if (!term || term.length > 40) {
+    return s.status(400).json({
+      error: "User ID অথবা username লিখুন।"
+    });
+  }
+
+  let r;
+
+  if (/^\\d+$/.test(term)) {
+    r = await pool.query(
+      `SELECT id,username,role
+       FROM users
+       WHERE id=$1
+       LIMIT 1`,
+      [term]
+    );
+  } else {
+    r = await pool.query(
+      `SELECT id,username,role
+       FROM users
+       WHERE username ILIKE $1
+       ORDER BY username
+       LIMIT 20`,
+      [`%${term}%`]
+    );
+  }
+
+  s.json({ users: r.rows });
+}));
+
 // Submit top-up
 app.post("/api/topups", auth, wrap(async (q, s) => {
   const { amountTaka, paymentMethod, senderNumber, trxId } = q.body || {};
