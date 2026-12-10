@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const express = require("express");
@@ -7,6 +6,7 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
 const { Pool } = require("pg");
 
 const app = express();
@@ -208,7 +208,7 @@ app.post("/api/auth/login", wrap(async (q, s) => {
 // My profile
 app.get("/api/me", auth, wrap(async (q, s) => {
   const r = await pool.query(
-    "SELECT u.id,u.username,u.role,w.money_paisa,w.coins,w.earnings_paisa FROM users u JOIN wallets w ON w.user_id=w.user_id AND u.id=w.user_id WHERE u.id=$1",
+    "SELECT u.id,u.username,u.role,w.money_paisa,w.coins,w.earnings_paisa FROM users u JOIN wallets w ON w.user_id=u.id WHERE u.id=$1",
     [q.user.sub]
   );
 
@@ -221,13 +221,7 @@ app.get("/api/me", auth, wrap(async (q, s) => {
 
 // Submit top-up
 app.post("/api/topups", auth, wrap(async (q, s) => {
-  const {
-    amountTaka,
-    paymentMethod,
-    senderNumber,
-    trxId
-  } = q.body || {};
-
+  const { amountTaka, paymentMethod, senderNumber, trxId } = q.body || {};
   const amount = paisa(amountTaka);
 
   if (!amount || amount < 10000 || amount > 50000000) {
@@ -241,21 +235,13 @@ app.post("/api/topups", auth, wrap(async (q, s) => {
     !valid(senderNumber, 30) ||
     !valid(trxId, 100)
   ) {
-    return s.status(400).json({
-      error: "পেমেন্ট তথ্য সঠিক নয়।"
-    });
+    return s.status(400).json({ error: "পেমেন্ট তথ্য সঠিক নয়।" });
   }
 
   try {
     const r = await pool.query(
       "INSERT INTO topups(user_id,amount_paisa,payment_method,sender_number,trx_id) VALUES($1,$2,$3,$4,$5) RETURNING id,status,amount_paisa,created_at",
-      [
-        q.user.sub,
-        amount,
-        paymentMethod,
-        senderNumber.trim(),
-        trxId.trim()
-      ]
+      [q.user.sub, amount, paymentMethod, senderNumber.trim(), trxId.trim()]
     );
 
     s.status(201).json({
@@ -264,79 +250,57 @@ app.post("/api/topups", auth, wrap(async (q, s) => {
     });
   } catch (e) {
     if (e.code === "23505") {
-      return s.status(409).json({
-        error: "TrxID আগে জমা হয়েছে।"
-      });
+      return s.status(409).json({ error: "TrxID আগে জমা হয়েছে।" });
     }
     throw e;
   }
-}));
-
-// My top-ups
+}));// My top-ups
 app.get("/api/topups/mine", auth, wrap(async (q, s) => {
   const r = await pool.query(
     "SELECT id,amount_paisa,payment_method,trx_id,status,created_at FROM topups WHERE user_id=$1 ORDER BY id DESC LIMIT 100",
     [q.user.sub]
   );
-
   s.json({ requests: r.rows });
 }));
 
 // Admin top-ups
 app.get("/api/admin/topups", auth, admin, wrap(async (q, s) => {
   const st = ["pending", "approved", "rejected"].includes(q.query.status)
-    ? q.query.status
-    : "pending";
-
+    ? q.query.status : "pending";
   const r = await pool.query(
     "SELECT t.*,u.username FROM topups t JOIN users u ON u.id=t.user_id WHERE t.status=$1 ORDER BY t.id LIMIT 200",
     [st]
   );
-
   s.json({ requests: r.rows });
 }));
 
 // Approve top-up
 app.post("/api/admin/topups/:id/approve", auth, admin, wrap(async (q, s) => {
   const c = await pool.connect();
-
   try {
     await c.query("BEGIN");
-
     const r = await c.query(
-      "SELECT * FROM topups WHERE id=$1 FOR UPDATE",
-      [q.params.id]
+      "SELECT * FROM topups WHERE id=$1 FOR UPDATE", [q.params.id]
     );
-
     if (!r.rowCount || r.rows[0].status !== "pending") {
       await c.query("ROLLBACK");
-      return s.status(409).json({
-        error: "Request নেই বা আগে review হয়েছে।"
-      });
+      return s.status(409).json({ error: "Request নেই বা আগে review হয়েছে।" });
     }
-
     const t = r.rows[0];
-
     await c.query(
       "UPDATE wallets SET money_paisa=money_paisa+$1,updated_at=NOW() WHERE user_id=$2",
       [t.amount_paisa, t.user_id]
     );
-
     await c.query(
       "UPDATE topups SET status='approved',reviewed_by=$1,reviewed_at=NOW() WHERE id=$2",
       [q.user.sub, t.id]
     );
-
     await c.query(
       "INSERT INTO ledger(user_id,entry_type,money_paisa,reference_type,reference_id) VALUES($1,'topup_approved',$2,'topup',$3)",
       [t.user_id, t.amount_paisa, t.id]
     );
-
     await c.query("COMMIT");
-
-    s.json({
-      message: "Top-up verified and wallet money credited. Coins are not added yet."
-    });
+    s.json({ message: "Top-up verified and wallet money credited. Coins are not added yet." });
   } catch (e) {
     await c.query("ROLLBACK");
     throw e;
@@ -351,60 +315,39 @@ app.post("/api/admin/topups/:id/reject", auth, admin, wrap(async (q, s) => {
     "UPDATE topups SET status='rejected',reviewed_by=$1,reviewed_at=NOW() WHERE id=$2 AND status='pending' RETURNING id",
     [q.user.sub, q.params.id]
   );
-
   if (!r.rowCount) {
-    return s.status(409).json({
-      error: "Request নেই বা আগে review হয়েছে।"
-    });
+    return s.status(409).json({ error: "Request নেই বা আগে review হয়েছে।" });
   }
-
   s.json({ message: "Rejected" });
 }));
 
 // Buy coins
 app.post("/api/wallet/buy-coins", auth, wrap(async (q, s) => {
   const amount = paisa(q.body?.amountTaka);
-
   if (!amount || amount % 100 !== 0 || amount > 50000000) {
-    return s.status(400).json({
-      error: "পূর্ণ টাকার পরিমাণ দিন।"
-    });
+    return s.status(400).json({ error: "পূর্ণ টাকার পরিমাণ দিন।" });
   }
-
   const coins = (amount / 100) * COINS_PER_TAKA;
   const c = await pool.connect();
-
   try {
     await c.query("BEGIN");
-
     const w = await c.query(
-      "SELECT money_paisa FROM wallets WHERE user_id=$1 FOR UPDATE",
-      [q.user.sub]
+      "SELECT money_paisa FROM wallets WHERE user_id=$1 FOR UPDATE", [q.user.sub]
     );
-
     if (!w.rowCount || Number(w.rows[0].money_paisa) < amount) {
       await c.query("ROLLBACK");
-      return s.status(400).json({
-        error: "Wallet-এ পর্যাপ্ত টাকা নেই।"
-      });
+      return s.status(400).json({ error: "Wallet-এ পর্যাপ্ত টাকা নেই।" });
     }
-
     await c.query(
       "UPDATE wallets SET money_paisa=money_paisa-$1,coins=coins+$2,updated_at=NOW() WHERE user_id=$3",
       [amount, coins, q.user.sub]
     );
-
     await c.query(
       "INSERT INTO ledger(user_id,entry_type,money_paisa,coins) VALUES($1,'coins_purchased',$2,$3)",
       [q.user.sub, -amount, coins]
     );
-
     await c.query("COMMIT");
-
-    s.json({
-      coinsAdded: coins,
-      message: "Coins কেনা সম্পন্ন।"
-    });
+    s.json({ coinsAdded: coins, message: "Coins কেনা সম্পন্ন।" });
   } catch (e) {
     await c.query("ROLLBACK");
     throw e;
@@ -418,7 +361,6 @@ app.get("/api/gifts", wrap(async (_q, s) => {
   const r = await pool.query(
     "SELECT id,name,coin_price FROM gifts WHERE active=true ORDER BY coin_price"
   );
-
   s.json({ gifts: r.rows });
 }));
 
@@ -429,106 +371,63 @@ app.post("/api/gifts/send", auth, wrap(async (q, s) => {
   const qty = Number(q.body?.quantity || 1);
 
   if (
-    !Number.isSafeInteger(receiver) ||
-    receiver < 1 ||
-    !Number.isSafeInteger(giftId) ||
-    giftId < 1 ||
-    !Number.isInteger(qty) ||
-    qty < 1 ||
-    qty > 100 ||
+    !Number.isSafeInteger(receiver) || receiver < 1 ||
+    !Number.isSafeInteger(giftId) || giftId < 1 ||
+    !Number.isInteger(qty) || qty < 1 || qty > 100 ||
     receiver === Number(q.user.sub)
   ) {
-    return s.status(400).json({
-      error: "Gift details সঠিক নয়।"
-    });
+    return s.status(400).json({ error: "Gift details সঠিক নয়।" });
   }
 
   const c = await pool.connect();
-
   try {
     await c.query("BEGIN");
-
     const g = await c.query(
-      "SELECT * FROM gifts WHERE id=$1 AND active=true",
-      [giftId]
+      "SELECT * FROM gifts WHERE id=$1 AND active=true", [giftId]
     );
-
     if (!g.rowCount) {
       await c.query("ROLLBACK");
-      return s.status(404).json({
-        error: "Gift পাওয়া যায়নি।"
-      });
+      return s.status(404).json({ error: "Gift পাওয়া যায়নি।" });
     }
-
     const totalCoins = Number(g.rows[0].coin_price) * qty;
     const totalPaisa = totalCoins * 10;
-
-    const ids = [
-      Number(q.user.sub),
-      receiver
-    ].sort((a, b) => a - b);
-
+    const ids = [Number(q.user.sub), receiver].sort((a, b) => a - b);
     const w = await c.query(
       "SELECT user_id,coins FROM wallets WHERE user_id=ANY($1::bigint[]) ORDER BY user_id FOR UPDATE",
       [ids]
     );
-
     if (w.rowCount !== 2) {
       await c.query("ROLLBACK");
-      return s.status(404).json({
-        error: "Sender বা receiver পাওয়া যায়নি।"
-      });
+      return s.status(404).json({ error: "Sender বা receiver পাওয়া যায়নি।" });
     }
-
-    const sender = w.rows.find(
-      x => Number(x.user_id) === Number(q.user.sub)
-    );
-
+    const sender = w.rows.find(x => Number(x.user_id) === Number(q.user.sub));
     if (Number(sender.coins) < totalCoins) {
       await c.query("ROLLBACK");
-      return s.status(400).json({
-        error: "পর্যাপ্ত coins নেই।"
-      });
+      return s.status(400).json({ error: "পর্যাপ্ত coins নেই।" });
     }
-
     const platform = Math.floor(totalPaisa * PLATFORM_PERCENT / 100);
     const receiverEarn = totalPaisa - platform;
-
     await c.query(
       "UPDATE wallets SET coins=coins-$1,updated_at=NOW() WHERE user_id=$2",
       [totalCoins, q.user.sub]
     );
-
     await c.query(
       "UPDATE wallets SET earnings_paisa=earnings_paisa+$1,updated_at=NOW() WHERE user_id=$2",
       [receiverEarn, receiver]
     );
-
     const tx = await c.query(
       "INSERT INTO gift_transactions(sender_user_id,receiver_user_id,gift_id,quantity,coins_spent,platform_paisa,receiver_earnings_paisa) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
-      [
-        q.user.sub,
-        receiver,
-        giftId,
-        qty,
-        totalCoins,
-        platform,
-        receiverEarn
-      ]
+      [q.user.sub, receiver, giftId, qty, totalCoins, platform, receiverEarn]
     );
-
     await c.query(
       "INSERT INTO ledger(user_id,entry_type,coins,reference_type,reference_id) VALUES($1,'gift_sent',$2,'gift',$3)",
       [q.user.sub, -totalCoins, tx.rows[0].id]
     );
-
     await c.query(
       "INSERT INTO ledger(user_id,entry_type,money_paisa,reference_type,reference_id) VALUES($1,'gift_received',$2,'gift',$3)",
       [receiver, receiverEarn, tx.rows[0].id]
     );
-
     await c.query("COMMIT");
-
     s.json({
       transactionId: tx.rows[0].id,
       coinsSpent: totalCoins,
@@ -541,69 +440,40 @@ app.post("/api/gifts/send", auth, wrap(async (q, s) => {
   } finally {
     c.release();
   }
-}));
-
-// Submit withdrawal
+}));// Submit withdrawal
 app.post("/api/withdrawals", auth, wrap(async (q, s) => {
-  const {
-    amountTaka,
-    paymentMethod,
-    accountNumber
-  } = q.body || {};
-
+  const { amountTaka, paymentMethod, accountNumber } = q.body || {};
   const amount = paisa(amountTaka);
-
   if (
-    !amount ||
-    amount < 10000 ||
-    amount > 50000000 ||
+    !amount || amount < 10000 || amount > 50000000 ||
     !["bkash", "nagad", "rocket"].includes(paymentMethod) ||
     !valid(accountNumber, 30)
   ) {
-    return s.status(400).json({
-      error: "সর্বনিম্ন উত্তোলন ৳100; তথ্য সঠিক দিন।"
-    });
+    return s.status(400).json({ error: "সর্বনিম্ন উত্তোলন ৳100; তথ্য সঠিক দিন।" });
   }
-
   const c = await pool.connect();
-
   try {
     await c.query("BEGIN");
-
     const w = await c.query(
-      "SELECT earnings_paisa FROM wallets WHERE user_id=$1 FOR UPDATE",
-      [q.user.sub]
+      "SELECT earnings_paisa FROM wallets WHERE user_id=$1 FOR UPDATE", [q.user.sub]
     );
-
     if (!w.rowCount || Number(w.rows[0].earnings_paisa) < amount) {
       await c.query("ROLLBACK");
-      return s.status(400).json({
-        error: "পর্যাপ্ত earnings নেই।"
-      });
+      return s.status(400).json({ error: "পর্যাপ্ত earnings নেই।" });
     }
-
     await c.query(
       "UPDATE wallets SET earnings_paisa=earnings_paisa-$1 WHERE user_id=$2",
       [amount, q.user.sub]
     );
-
     const r = await c.query(
       "INSERT INTO withdrawals(user_id,amount_paisa,payment_method,account_number) VALUES($1,$2,$3,$4) RETURNING id,status,amount_paisa",
-      [
-        q.user.sub,
-        amount,
-        paymentMethod,
-        accountNumber.trim()
-      ]
+      [q.user.sub, amount, paymentMethod, accountNumber.trim()]
     );
-
     await c.query(
       "INSERT INTO ledger(user_id,entry_type,money_paisa,reference_type,reference_id) VALUES($1,'withdrawal_requested',$2,'withdrawal',$3)",
       [q.user.sub, -amount, r.rows[0].id]
     );
-
     await c.query("COMMIT");
-
     s.status(201).json({ request: r.rows[0] });
   } catch (e) {
     await c.query("ROLLBACK");
@@ -616,14 +486,11 @@ app.post("/api/withdrawals", auth, wrap(async (q, s) => {
 // Admin withdrawals
 app.get("/api/admin/withdrawals", auth, admin, wrap(async (q, s) => {
   const st = ["pending", "approved", "rejected"].includes(q.query.status)
-    ? q.query.status
-    : "pending";
-
+    ? q.query.status : "pending";
   const r = await pool.query(
     "SELECT w.*,u.username FROM withdrawals w JOIN users u ON u.id=w.user_id WHERE w.status=$1 ORDER BY w.id LIMIT 200",
     [st]
   );
-
   s.json({ requests: r.rows });
 }));
 
@@ -633,13 +500,9 @@ app.post("/api/admin/withdrawals/:id/approve", auth, admin, wrap(async (q, s) =>
     "UPDATE withdrawals SET status='approved',reviewed_by=$1,reviewed_at=NOW() WHERE id=$2 AND status='pending' RETURNING id",
     [q.user.sub, q.params.id]
   );
-
   if (!r.rowCount) {
-    return s.status(409).json({
-      error: "Request নেই বা আগে review হয়েছে।"
-    });
+    return s.status(409).json({ error: "Request নেই বা আগে review হয়েছে।" });
   }
-
   s.json({
     message: "Approved. Admin must manually send the money and confirm payment."
   });
@@ -648,41 +511,29 @@ app.post("/api/admin/withdrawals/:id/approve", auth, admin, wrap(async (q, s) =>
 // Reject withdrawal
 app.post("/api/admin/withdrawals/:id/reject", auth, admin, wrap(async (q, s) => {
   const c = await pool.connect();
-
   try {
     await c.query("BEGIN");
-
     const r = await c.query(
-      "SELECT * FROM withdrawals WHERE id=$1 FOR UPDATE",
-      [q.params.id]
+      "SELECT * FROM withdrawals WHERE id=$1 FOR UPDATE", [q.params.id]
     );
-
     if (!r.rowCount || r.rows[0].status !== "pending") {
       await c.query("ROLLBACK");
-      return s.status(409).json({
-        error: "Request নেই বা আগে review হয়েছে।"
-      });
+      return s.status(409).json({ error: "Request নেই বা আগে review হয়েছে।" });
     }
-
     const w = r.rows[0];
-
     await c.query(
       "UPDATE withdrawals SET status='rejected',reviewed_by=$1,reviewed_at=NOW() WHERE id=$2",
       [q.user.sub, w.id]
     );
-
     await c.query(
       "UPDATE wallets SET earnings_paisa=earnings_paisa+$1 WHERE user_id=$2",
       [w.amount_paisa, w.user_id]
     );
-
     await c.query(
       "INSERT INTO ledger(user_id,entry_type,money_paisa,reference_type,reference_id) VALUES($1,'withdrawal_refund',$2,'withdrawal',$3)",
       [w.user_id, w.amount_paisa, w.id]
     );
-
     await c.query("COMMIT");
-
     s.json({ message: "Rejected; earnings refunded." });
   } catch (e) {
     await c.query("ROLLBACK");
@@ -697,20 +548,66 @@ app.get("/api/admin/users", auth, admin, wrap(async (_q, s) => {
   const r = await pool.query(
     "SELECT u.id,u.username,u.role,u.created_at,w.money_paisa,w.coins,w.earnings_paisa FROM users u JOIN wallets w ON w.user_id=u.id ORDER BY u.id DESC LIMIT 200"
   );
-
   s.json({ users: r.rows });
 }));
+
+// TEMPORARY: Admin password reset. Remove this route after successful use.
+app.post("/api/admin/reset-password",
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 3,
+    standardHeaders: true,
+    legacyHeaders: false
+  }),
+  wrap(async (q, s) => {
+    const resetKey = process.env.PASSWORD_RESET_KEY || "";
+    const provided = q.get("x-password-reset-key") || "";
+    const expectedBuffer = Buffer.from(resetKey);
+    const providedBuffer = Buffer.from(provided);
+
+    if (
+      !resetKey ||
+      expectedBuffer.length !== providedBuffer.length ||
+      !crypto.timingSafeEqual(expectedBuffer, providedBuffer)
+    ) {
+      return s.status(403).json({ error: "Reset অনুমতি নেই।" });
+    }
+
+    const { username, password } = q.body || {};
+    if (
+      username !== "enjoytest123" ||
+      !valid(password, 200) ||
+      password.length < 12
+    ) {
+      return s.status(400).json({
+        error: "Admin username অথবা password সঠিক নয়। Password কমপক্ষে ১২ অক্ষরের হতে হবে।"
+      });
+    }
+
+    const hash = await bcrypt.hash(password, 12);
+    const result = await pool.query(
+      "UPDATE users SET password_hash=$1 WHERE username=$2 AND role='admin' RETURNING id,username",
+      [hash, username]
+    );
+
+    if (!result.rowCount) {
+      return s.status(404).json({ error: "Admin account পাওয়া যায়নি।" });
+    }
+
+    s.json({
+      ok: true,
+      message: "Admin password reset successful."
+    });
+  })
+);
 
 // Error handler
 app.use((e, _q, s, _n) => {
   console.error(e);
-  s.status(500).json({
-    error: "সার্ভারে সমস্যা হয়েছে।"
-  });
+  s.status(500).json({ error: "সার্ভারে সমস্যা হয়েছে।" });
 });
 
 // Start server
 app.listen(PORT, () => {
   console.log(`EnjoyLive API listening on ${PORT}`);
 });
-        
