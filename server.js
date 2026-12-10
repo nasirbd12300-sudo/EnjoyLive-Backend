@@ -242,7 +242,7 @@ app.get("/api/users/search", auth, wrap(async (q, s) => {
 
   let r;
 
-  if (/^\\d+$/.test(term)) {
+  if (/^\d+$/.test(term)) {
     r = await pool.query(
       `SELECT id,username,role
        FROM users
