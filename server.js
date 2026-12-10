@@ -264,6 +264,64 @@ app.get("/api/users/search", auth, wrap(async (q, s) => {
   s.json({ users: r.rows });
 }));
 
+// Private one-to-one messages. The table is created automatically if absent.
+const messagingReady = pool.query(`
+  CREATE TABLE IF NOT EXISTS direct_messages (
+    id BIGSERIAL PRIMARY KEY,
+    sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    receiver_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body TEXT NOT NULL CHECK (char_length(body) BETWEEN 1 AND 2000),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    read_at TIMESTAMPTZ
+  )
+`).then(() => pool.query(
+  "CREATE INDEX IF NOT EXISTS direct_messages_pair_idx ON direct_messages (sender_id, receiver_id, id)"
+));
+
+app.get("/api/messages/:userId", auth, wrap(async (q, s) => {
+  await messagingReady;
+  const other = Number(q.params.userId);
+  const me = Number(q.user.sub);
+  if (!Number.isSafeInteger(other) || other < 1 || other === me) {
+    return s.status(400).json({ error: "User ID সঠিক নয়।" });
+  }
+  const exists = await pool.query("SELECT id FROM users WHERE id=$1", [other]);
+  if (!exists.rowCount) return s.status(404).json({ error: "ইউজার পাওয়া যায়নি।" });
+  const r = await pool.query(
+    `SELECT id,sender_id,receiver_id,body,created_at
+     FROM direct_messages
+     WHERE (sender_id=$1 AND receiver_id=$2) OR (sender_id=$2 AND receiver_id=$1)
+     ORDER BY id ASC LIMIT 500`,
+    [me, other]
+  );
+  await pool.query(
+    "UPDATE direct_messages SET read_at=NOW() WHERE sender_id=$1 AND receiver_id=$2 AND read_at IS NULL",
+    [other, me]
+  );
+  s.json({ messages: r.rows });
+}));
+
+app.post("/api/messages", auth, rateLimit({
+  windowMs: 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false
+}), wrap(async (q, s) => {
+  await messagingReady;
+  const receiver = Number(q.body?.receiverUserId);
+  const body = typeof q.body?.body === "string" ? q.body.body.trim() : "";
+  const sender = Number(q.user.sub);
+  if (!Number.isSafeInteger(receiver) || receiver < 1 || receiver === sender ||
+      !body || body.length > 2000) {
+    return s.status(400).json({ error: "মেসেজের তথ্য সঠিক নয়।" });
+  }
+  const exists = await pool.query("SELECT id FROM users WHERE id=$1", [receiver]);
+  if (!exists.rowCount) return s.status(404).json({ error: "প্রাপক ইউজার পাওয়া যায়নি।" });
+  const r = await pool.query(
+    `INSERT INTO direct_messages(sender_id,receiver_id,body)
+     VALUES($1,$2,$3) RETURNING id,sender_id,receiver_id,body,created_at`,
+    [sender, receiver, body]
+  );
+  s.status(201).json({ message: r.rows[0] });
+}));
+
 // Submit top-up
 app.post("/api/topups", auth, wrap(async (q, s) => {
   const { amountTaka, paymentMethod, senderNumber, trxId } = q.body || {};
