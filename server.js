@@ -278,6 +278,46 @@ const messagingReady = pool.query(`
   "CREATE INDEX IF NOT EXISTS direct_messages_pair_idx ON direct_messages (sender_id, receiver_id, id)"
 ));
 
+// Live private-message events (Server-Sent Events)
+const messageEventClients = new Map();
+function notifyMessageUsers(message) {
+  for (const userId of [String(message.sender_id), String(message.receiver_id)]) {
+    const clients = messageEventClients.get(userId);
+    if (!clients) continue;
+    const payload = `data: ${JSON.stringify({ type: "message", conversationUserId: userId === String(message.sender_id) ? String(message.receiver_id) : String(message.sender_id), messageId: message.id })}\n\n`;
+    for (const client of clients) {
+      try { client.write(payload); } catch { clients.delete(client); }
+    }
+  }
+}
+app.get("/api/messages/events", (q, s) => {
+  try {
+    const token = String(q.query.token || "");
+    const user = jwt.verify(token, SECRET);
+    const userId = String(user.sub);
+    s.status(200);
+    s.set({
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no"
+    });
+    s.flushHeaders?.();
+    s.write("retry: 3000\\n\\n");
+    if (!messageEventClients.has(userId)) messageEventClients.set(userId, new Set());
+    const clients = messageEventClients.get(userId);
+    clients.add(s);
+    const keepAlive = setInterval(() => { try { s.write(": keep-alive\\n\\n"); } catch {} }, 25000);
+    q.on("close", () => {
+      clearInterval(keepAlive);
+      clients.delete(s);
+      if (!clients.size) messageEventClients.delete(userId);
+    });
+  } catch {
+    s.status(401).end();
+  }
+});
+
 app.get("/api/messages/inbox", auth, wrap(async (q, s) => {
   await messagingReady;
   const me = Number(q.user.sub);
@@ -349,6 +389,7 @@ app.post("/api/messages", auth, rateLimit({
      VALUES($1,$2,$3) RETURNING id,sender_id,receiver_id,body,created_at`,
     [sender, receiver, body]
   );
+  notifyMessageUsers(r.rows[0]);
   s.status(201).json({ message: r.rows[0] });
 }));
 
