@@ -303,11 +303,11 @@ app.get("/api/messages/events", (q, s) => {
       "X-Accel-Buffering": "no"
     });
     s.flushHeaders?.();
-    s.write("retry: 3000\\n\\n");
+    s.write("retry: 3000\n\n");
     if (!messageEventClients.has(userId)) messageEventClients.set(userId, new Set());
     const clients = messageEventClients.get(userId);
     clients.add(s);
-    const keepAlive = setInterval(() => { try { s.write(": keep-alive\\n\\n"); } catch {} }, 25000);
+    const keepAlive = setInterval(() => { try { s.write(": keep-alive\n\n"); } catch {} }, 25000);
     q.on("close", () => {
       clearInterval(keepAlive);
       clients.delete(s);
